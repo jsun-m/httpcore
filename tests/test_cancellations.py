@@ -1,3 +1,4 @@
+import asyncio
 import typing
 
 import anyio
@@ -243,3 +244,163 @@ async def test_h2_timeout_during_response():
 
         assert not conn.is_closed()
         assert conn.is_idle()
+
+
+# Cancellations delivered with asyncio's `Task.cancel()`, as `asyncio.wait_for()` and
+# `asyncio.timeout()` deliver them, are not scoped: an anyio shield does not stop them,
+# and they can land on any await. Whatever await they land on, the pool must not keep a
+# connection that no request holds. See #1093.
+
+RESPONSE = [
+    b"HTTP/1.1 200 OK\r\n",
+    b"Content-Type: plain/text\r\n",
+    b"Content-Length: 13\r\n",
+    b"\r\n",
+    b"Hello, world!",
+]
+
+
+def cancel_on(event_name: str) -> typing.Any:
+    """A trace callback that cancels the current asyncio task when `event_name` is
+    reported. The cancellation lands on the next await after the event."""
+
+    async def trace(name: str, info: typing.Any) -> None:
+        if name == event_name:
+            asyncio.current_task().cancel()  # type: ignore[union-attr]
+
+    return trace
+
+
+class CloseStream(httpcore.AsyncMockStream):
+    def __init__(self, buffer: typing.List[bytes], cancel_on_close: bool) -> None:
+        super().__init__(buffer)
+        self._cancel_on_close = cancel_on_close
+
+    async def aclose(self) -> None:
+        # Like a socket: closed at once, then a cancellation lands on the await
+        # that follows.
+        await super().aclose()
+        if self._cancel_on_close:
+            asyncio.current_task().cancel()  # type: ignore[union-attr]
+            await asyncio.sleep(0)
+
+
+class CloseBackend(httpcore.AsyncMockBackend):
+    def __init__(self, buffer: typing.List[bytes]) -> None:
+        super().__init__(buffer)
+        self.streams: typing.List[CloseStream] = []
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: typing.Optional[float] = None,
+        local_address: typing.Optional[str] = None,
+        socket_options: typing.Optional[typing.Iterable[httpcore.SOCKET_OPTION]] = None,
+    ) -> httpcore.AsyncNetworkStream:
+        stream = CloseStream(list(self._buffer), cancel_on_close=not self.streams)
+        self.streams.append(stream)
+        return stream
+
+
+async def assert_pool_serves_requests(pool: httpcore.AsyncConnectionPool) -> None:
+    assert all(c.is_idle() or c.is_closed() for c in pool.connections), pool.connections
+    response = await pool.request(
+        "GET", "http://example.com/", extensions={"timeout": {"pool": 1.0}}
+    )
+    assert response.status == 200
+
+
+@pytest.mark.parametrize("anyio_backend", ["asyncio"])
+@pytest.mark.anyio
+async def test_connection_pool_cancelled_before_using_new_connection():
+    """
+    A request that is cancelled after the pool created a connection for it, but before
+    the request started to use that connection, must not leave the connection in the
+    pool. Repeated, such connections used to fill the pool for good.
+    """
+    network_backend = httpcore.AsyncMockBackend(RESPONSE)
+    async with httpcore.AsyncConnectionPool(
+        network_backend=network_backend, max_connections=1
+    ) as pool:
+        for _ in range(3):
+            tasks = [
+                asyncio.create_task(pool.request("GET", "http://example.com/"))
+                for _ in range(2)
+            ]
+            await asyncio.sleep(0)
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        assert not pool.connections
+        await assert_pool_serves_requests(pool)
+
+
+@pytest.mark.parametrize("anyio_backend", ["asyncio"])
+@pytest.mark.anyio
+async def test_connection_pool_cancelled_after_connecting():
+    """
+    A request that is cancelled after its connection is established, but before the
+    request is sent, must not leave that connection, and its socket, in the pool.
+    """
+    network_backend = httpcore.AsyncMockBackend(RESPONSE)
+    async with httpcore.AsyncConnectionPool(
+        network_backend=network_backend, max_connections=1
+    ) as pool:
+        for _ in range(3):
+            with pytest.raises(asyncio.CancelledError):
+                await pool.request(
+                    "GET",
+                    "http://example.com/",
+                    extensions={
+                        "trace": cancel_on("connection.connect_tcp.complete"),
+                        "timeout": {"pool": 1.0},
+                    },
+                )
+        assert not pool.connections
+        await assert_pool_serves_requests(pool)
+
+
+@pytest.mark.parametrize("anyio_backend", ["asyncio"])
+@pytest.mark.anyio
+async def test_connection_pool_cancelled_while_closing_response():
+    """
+    A request that is cancelled while its response is being closed must still leave
+    the pool, and must not leave its connection behind.
+    """
+    network_backend = httpcore.AsyncMockBackend(RESPONSE)
+    async with httpcore.AsyncConnectionPool(
+        network_backend=network_backend, max_connections=1
+    ) as pool:
+        for _ in range(3):
+            with pytest.raises(asyncio.CancelledError):
+                await pool.request(
+                    "GET",
+                    "http://example.com/",
+                    extensions={
+                        "trace": cancel_on("http11.response_closed.started"),
+                        "timeout": {"pool": 1.0},
+                    },
+                )
+        assert not pool._requests
+        assert not pool.connections
+        await assert_pool_serves_requests(pool)
+
+
+@pytest.mark.parametrize("anyio_backend", ["asyncio"])
+@pytest.mark.anyio
+async def test_connection_pool_closes_every_connection_when_cancelled():
+    """
+    A cancellation while the pool closes its connections must not leave the
+    remaining ones open: they are no longer in the pool, so nothing would close them.
+    """
+    network_backend = CloseBackend(RESPONSE)
+    pool = httpcore.AsyncConnectionPool(network_backend=network_backend)
+    await asyncio.gather(
+        *[pool.request("GET", f"http://example.com/{i}") for i in range(3)]
+    )
+    assert len(pool.connections) == 3
+    with pytest.raises(asyncio.CancelledError):
+        await pool.aclose()
+    assert [stream._closed for stream in network_backend.streams] == [True] * 3
+    assert not pool.connections

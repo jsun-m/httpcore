@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## Unreleased
 
 - Fix `max_keepalive_connections` not being properly handled. (#1000)
+- Fix connections leaking from the pool when a request is cancelled with asyncio's `Task.cancel()` (as `asyncio.wait_for()` and `asyncio.timeout()` do), which filled the pool and made every later request fail with `PoolTimeout`. (#1093)
 
 ## Version 1.0.9 (April 24th, 2025)
 

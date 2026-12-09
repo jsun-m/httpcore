@@ -279,12 +279,31 @@ class ConnectionPool(RequestInterface):
         """
         closing_connections = []
 
+        # The connections that a request in the pool still holds.
+        held_connections = {
+            id(request.connection)
+            for request in self._requests
+            if request.connection is not None
+        }
+
         # First we handle cleaning up any connections that are closed,
-        # have expired their keep-alive, or surplus idle connections.
+        # have expired their keep-alive, are orphaned, or surplus idle connections.
         for connection in list(self._connections):
             if connection.is_closed():
                 # log: "removing closed connection"
                 self._connections.remove(connection)
+            elif not connection.is_idle() and id(connection) not in held_connections:
+                # log: "closing orphaned connection"
+                #
+                # A connection that is not idle but that no request holds can never
+                # be used again: the request it was created for, or that was using
+                # it, was cancelled before the connection could return to idle.
+                # For example, a request is assigned a new connection and is then
+                # cancelled before it starts to use it, or is cancelled after the
+                # connection is established but before the request is sent.
+                # Left in the pool, it would hold a slot forever.
+                self._connections.remove(connection)
+                closing_connections.append(connection)
             elif connection.has_expired():
                 # log: "closing expired connection"
                 self._connections.remove(connection)
@@ -340,9 +359,21 @@ class ConnectionPool(RequestInterface):
 
     def _close_connections(self, closing: list[ConnectionInterface]) -> None:
         # Close connections which have been removed from the pool.
+        #
+        # They are no longer in the pool, so a connection left open here would
+        # never be closed. Close every one of them even if closing one is
+        # interrupted (the shield does not stop asyncio's `Task.cancel()`), then
+        # re-raise the first error.
+        error: BaseException | None = None
         with ShieldCancellation():
             for connection in closing:
-                connection.close()
+                try:
+                    connection.close()
+                except BaseException as exc:
+                    if error is None:
+                        error = exc
+        if error is not None:
+            raise error
 
     def close(self) -> None:
         # Explicitly close the connection pool.
@@ -409,12 +440,17 @@ class PoolByteStream:
     def close(self) -> None:
         if not self._closed:
             self._closed = True
-            with ShieldCancellation():
-                if hasattr(self._stream, "close"):
-                    self._stream.close()
+            try:
+                with ShieldCancellation():
+                    if hasattr(self._stream, "close"):
+                        self._stream.close()
+            finally:
+                # The shield above does not stop a cancellation that is not scoped,
+                # such as asyncio's `Task.cancel()`. Whatever happened while closing
+                # the stream, the request must leave the pool, or it holds its
+                # connection, and so a pool slot, forever.
+                with self._pool._optional_thread_lock:
+                    self._pool._requests.remove(self._pool_request)
+                    closing = self._pool._assign_requests_to_connections()
 
-            with self._pool._optional_thread_lock:
-                self._pool._requests.remove(self._pool_request)
-                closing = self._pool._assign_requests_to_connections()
-
-            self._pool._close_connections(closing)
+                self._pool._close_connections(closing)
